@@ -1,0 +1,153 @@
+Frontend Instructions Only (React/TypeScript)
+
+Goal: Implement the user flow UI and state transitions for KYC and tier upgrades. No backend logic should be implemented—the frontend only sends and receives data to/from the backend.
+
+Tier 1: Email + BVN Verification
+
+Step 1: User enters email
+
+Input field for email.
+
+Submit button sends email to backend via API.
+
+Frontend task: Show loader while waiting for OTP.
+
+Step 2: User enters OTP
+
+Input field for OTP.
+
+Submit button sends OTP to backend for verification.
+
+Frontend task: Show error if OTP invalid; proceed if valid.
+
+Step 3: Ask for BVN
+
+Input field for BVN.
+
+Submit button sends BVN to backend.
+
+Frontend task: Show success message if backend confirms.
+
+Step 4: Backend confirms Tier 1 upgrade
+
+Frontend task: Display “Congrats, you are now Tier 1!”
+
+Proceed to Tier 2 flow.
+
+Tier 2: NIN + Face Verification
+
+Step 1: Ask for NIN
+
+Input field for NIN.
+
+Submit button sends NIN to backend for matching with BVN.
+
+Step 2: Ask for NIN slip upload
+
+File upload component.
+
+Submit button sends file to backend.
+
+Step 3: Ask for live camera feed
+
+Frontend captures 5-second live video (WebRTC).
+
+Send captured feed + NIN slip to backend.
+
+Step 4: Backend confirms Tier 2 upgrade
+
+Frontend task: Display success message or failure.
+
+Proceed to Tier 3 flow.
+
+Tier 3: Address & Advanced Verification
+
+Step 1: Ask for house address
+
+Input field for address.
+
+Submit sends address to backend for verification.
+
+User has 5 attempts.
+
+Frontend task: Show verified/not verified message. Stop after 5 failed attempts and display “Manual verification required”.
+
+Step 2: Request location access
+
+Use browser geolocation API.
+
+Send location coordinates to backend to match with provided address.
+
+User has 5 attempts.
+
+Frontend task: Display success/failure. Stop at Tier 2 if failed after 5 tries.
+
+Step 3: Ask for another ID with address
+
+Input field + file upload for ID.
+
+Send ID to backend for:
+
+Address match with NIN/BVN
+
+Face match verification
+
+Frontend task: Show success/failure message.
+
+5 retries maximum
+
+Step 4: Ask for delivery receipt forwarding
+
+User must forward any delivery order receipt to akimy.onboardx@gmail.com.
+
+Button “Done” triggers check to backend.
+
+Frontend task: Show success/failure.
+
+If failed, fallback to manual verification.
+
+Step 5: Ask for live camera feed + NIN slip
+
+Capture live face video.
+
+Send video + NIN slip to backend.
+
+Frontend task: Display success/failure.
+
+Step 6: Backend confirms Tier 3 upgrade
+
+Frontend task: Display “Congrats, you are now Tier 3!”
+
+Else, show fallback to manual verification.
+
+Frontend Implementation Notes
+
+Only frontend logic:
+
+Display forms, capture input, show loader/spinner.
+
+Send/receive data via API calls.
+
+Handle retries and attempt limits on UI, but actual verification is backend.
+
+Do not implement any verification or matching logic in frontend.
+
+State Management:
+
+Keep track of: tier level, attempts left, API status, errors.
+
+Use useState and useEffect for flows.
+
+Media Capture:
+
+Use getUserMedia for live camera capture.
+
+Convert video to blob or base64 and send to backend.
+
+Retry Handling:
+
+Show remaining attempts to the user.
+
+Stop flow when max attempts reached.
+
+✅ Key Point: Frontend only manages flow, UI, and communication with backend. All verification, matching, and upgrades are handled by backend.

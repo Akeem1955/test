@@ -1,507 +1,408 @@
-import { createContext, useContext, useEffect, useMemo, useReducer } from 'react'
+import { createContext, useCallback, useContext, useMemo, useReducer } from 'react'
+import {
+  FLOW_STEPS,
+  TOTAL_STEPS,
+  getStepDefinition,
+  getStepIndex,
+  isLastStepOfTier,
+  stepOrder,
+  type LimitOutcome,
+  type StepDefinition,
+  type StepId,
+  type TierNumber,
+} from '../config/flow'
 
-export type StepStatus = 'locked' | 'current' | 'passed' | 'failed'
+export type StepPhase = 'pending' | 'active' | 'loading' | 'success' | 'error' | 'blocked'
 
-type FeedbackTone = 'success' | 'warning' | 'error' | 'info'
-
-interface Feedback {
-  tone: FeedbackTone
-  message: string
+export interface StepState {
+  phase: StepPhase
+  attempts: number
+  message?: string
+  error?: string
 }
 
-interface LevelMeta {
-  step: number
+export interface ManualReviewState {
   title: string
-  subtitle: string
-  points: number
-  penalty: number
+  message: string
+  tierLocked: TierNumber
 }
 
-interface Coordinates {
-  lat: number
-  lng: number
+export interface VerificationData {
+  email?: string
+  otp?: string
+  bvn?: string
+  nin?: string
+  ninSlip?: File | null
+  ninSlipUrl?: string
+  address?: string
+  location?: {
+    lat: number
+    lng: number
+  } | null
+  tier2FaceVideo?: Blob | null
+  tier2FaceVideoUrl?: string
+  addressIdNumber?: string
+  addressIdFile?: File | null
+  addressIdFileUrl?: string
+  receiptForwarded?: boolean
+  tier3FaceVideo?: Blob | null
+  tier3FaceVideoUrl?: string
 }
 
-type AttemptKey = 'address' | 'face'
-
-interface TrustLogEntry {
-  id: string
-  step: number
-  label: string
+interface TimelineEntry {
+  stepId: StepId
   outcome: 'success' | 'failure'
-  delta: number
   note: string
   timestamp: number
 }
 
 interface VerificationState {
-  firstName: string
-  surname: string
-  email: string
-  address: string
-  googleName: string
-  googleAvatar: string
-  idUploaded: boolean
-  idDocumentName: string
-  idPreviewUrl: string
-  faceVerified: boolean
-  faceImageName: string
-  facePreviewUrl: string
-  locationMatch: boolean
-  locationCoords: Coordinates | null
-  score: number
-  cutoff: number
-  currentStep: number
-  totalSteps: number
-  maxScore: number
-  stepStatuses: StepStatus[]
-  stepScore: number[]
-  attempts: Record<AttemptKey, number>
-  feedback: Feedback | null
-  trustLog: TrustLogEntry[]
-  hydrated: boolean
+  currentStepIndex: number
+  steps: Record<StepId, StepState>
+  tierStatuses: Record<TierNumber, 'locked' | 'current' | 'completed'>
+  manualReview: ManualReviewState | null
+  data: VerificationData
+  timeline: TimelineEntry[]
 }
 
-interface BasicInfoPayload {
-  firstName: string
-  surname: string
+interface StepResult {
+  message?: string
+  data?: Partial<VerificationData>
+  timelineNote?: string
 }
 
-interface GoogleProfilePayload {
-  email: string
-  name: string
-  avatar: string
-}
-
-interface IdDocumentPayload {
-  fileName: string
-  previewUrl: string
-}
-
-interface FaceDocumentPayload {
-  fileName: string
-  previewUrl: string
-  verified: boolean
-}
-
-interface LocationPayload {
-  coords: Coordinates
-  match: boolean
-}
-
-interface OutcomePayload {
-  step: number
-  outcome: 'success' | 'failure'
-  message: string
-  tone?: FeedbackTone
-  scoreOverride?: number
-  penaltyOverride?: number
+interface StepOptions {
+  autoAdvance?: boolean
+  successMessage?: string
 }
 
 interface VerificationContextValue {
+  definitions: StepDefinition[]
+  stepOrder: StepId[]
   state: VerificationState
-  levelConfig: LevelMeta[]
-  recordOutcome: (payload: OutcomePayload) => void
-  setBasicInfo: (payload: BasicInfoPayload) => void
-  registerGoogleProfile: (payload: GoogleProfilePayload) => void
-  setAddress: (address: string) => void
-  setIdDocument: (payload: IdDocumentPayload) => void
-  setFaceDocument: (payload: FaceDocumentPayload) => void
-  setLocationDecision: (payload: LocationPayload) => void
-  incrementAttempt: (key: AttemptKey) => void
+  currentStep: StepDefinition
+  currentStepState: StepState
+  manualReview: ManualReviewState | null
+  performStep: (stepId: StepId, task: () => Promise<StepResult | void> | StepResult | void, options?: StepOptions) => Promise<boolean>
+  updateData: (data: Partial<VerificationData>) => void
+  getStepState: (stepId: StepId) => StepState
+  getAttemptsLeft: (stepId: StepId) => number | null
   goNext: () => void
   goBack: () => void
-  goToStep: (step: number) => void
+  goToStep: (stepId: StepId) => void
+  canGoNext: boolean
+  canGoBack: boolean
+  isAtEnd: boolean
   reset: () => void
-  clearFeedback: () => void
-  setFeedback: (feedback: Feedback) => void
-  maxScore: number
 }
 
 type Action =
-  | { type: 'SET_BASIC_INFO'; payload: BasicInfoPayload }
-  | { type: 'REGISTER_GOOGLE_PROFILE'; payload: GoogleProfilePayload }
-  | { type: 'SET_ADDRESS'; payload: string }
-  | { type: 'SET_ID_DOCUMENT'; payload: IdDocumentPayload }
-  | { type: 'SET_FACE_DOCUMENT'; payload: FaceDocumentPayload }
-  | { type: 'SET_LOCATION'; payload: LocationPayload }
-  | { type: 'RECORD_OUTCOME'; payload: OutcomePayload }
-  | { type: 'INCREMENT_ATTEMPT'; payload: AttemptKey }
-  | { type: 'NEXT_STEP' }
-  | { type: 'PREV_STEP' }
-  | { type: 'GO_TO_STEP'; payload: number }
-  | { type: 'SET_FEEDBACK'; payload: Feedback }
-  | { type: 'CLEAR_FEEDBACK' }
+  | { type: 'BEGIN_STEP'; stepId: StepId }
+  | { type: 'COMPLETE_STEP'; stepId: StepId; message?: string; data?: Partial<VerificationData>; timelineNote?: string }
+  | { type: 'FAIL_STEP'; stepId: StepId; error: string; limitReached: boolean; manualReview: ManualReviewState | null }
+  | { type: 'ADVANCE_STEP'; fromStep: StepId }
+  | { type: 'GO_BACK' }
+  | { type: 'GO_TO_STEP'; stepId: StepId }
+  | { type: 'SET_DATA'; data: Partial<VerificationData> }
+  | { type: 'SET_MANUAL_REVIEW'; manualReview: ManualReviewState | null }
   | { type: 'RESET' }
-  | { type: 'HYDRATE'; payload: VerificationState }
-  | { type: 'MARK_HYDRATED' }
 
-declare global {
-  interface Window {
-    __ONBOARDX_DEBUG__?: boolean
-  }
+const initialStepState = (): Record<StepId, StepState> =>
+  FLOW_STEPS.reduce((acc, step, index) => {
+    acc[step.id] = {
+      phase: index === 0 ? 'active' : 'pending',
+      attempts: 0,
+      message: undefined,
+      error: undefined,
+    }
+    return acc
+  }, {} as Record<StepId, StepState>)
+
+const initialTierStatuses: Record<TierNumber, 'locked' | 'current' | 'completed'> = {
+  1: 'current',
+  2: 'locked',
+  3: 'locked',
 }
-
-export const LEVEL_CONFIG: LevelMeta[] = [
-  {
-    step: 1,
-    title: 'Level 1 · Basic Intel',
-    subtitle: 'Bring your agent alias to life',
-    points: 10,
-    penalty: 5,
-  },
-  {
-    step: 2,
-    title: 'Level 2 · Google Sync',
-    subtitle: 'Link your secret Google dossier',
-    points: 15,
-    penalty: 6,
-  },
-  {
-    step: 3,
-    title: 'Level 3 · Address Beacon',
-    subtitle: 'Prove your hideout coordinates',
-    points: 15,
-    penalty: 6,
-  },
-  {
-    step: 4,
-    title: 'Level 4 · ID Uplink',
-    subtitle: 'Beam up a government credential',
-    points: 15,
-    penalty: 7,
-  },
-  {
-    step: 5,
-    title: 'Level 5 · Face Scan',
-    subtitle: 'Match the agent to the badge',
-    points: 20,
-    penalty: 10,
-  },
-  {
-    step: 6,
-    title: 'Level 6 · Location Ping',
-    subtitle: 'Confirm you are on the right grid',
-    points: 15,
-    penalty: 7,
-  },
-  {
-    step: 7,
-    title: 'Level 7 · Final Grade',
-    subtitle: 'Debrief, tally, celebrate',
-    points: 0,
-    penalty: 0,
-  },
-]
-
-const MAX_SCORE = LEVEL_CONFIG.reduce((acc, level) => acc + level.points, 0)
-
-const STORAGE_KEY = 'onboardx_verification_state_v1'
-
-const fallbackStepStatuses = () =>
-  LEVEL_CONFIG.map((level) => (level.step === 1 ? 'current' : 'locked')) as StepStatus[]
-
-const fallbackStepScore = () => LEVEL_CONFIG.map(() => 0)
 
 const createInitialState = (): VerificationState => ({
-  firstName: '',
-  surname: '',
-  email: '',
-  address: '',
-  googleName: '',
-  googleAvatar: '',
-  idUploaded: false,
-  idDocumentName: '',
-  idPreviewUrl: '',
-  faceVerified: false,
-  faceImageName: '',
-  facePreviewUrl: '',
-  locationMatch: false,
-  locationCoords: null,
-  score: 0,
-  cutoff: 70,
-  currentStep: 1,
-  totalSteps: LEVEL_CONFIG.length,
-  maxScore: MAX_SCORE,
-  stepStatuses: fallbackStepStatuses(),
-  stepScore: fallbackStepScore(),
-  attempts: {
-    address: 0,
-    face: 0,
+  currentStepIndex: 0,
+  steps: initialStepState(),
+  tierStatuses: { ...initialTierStatuses },
+  manualReview: null,
+  data: {
+    ninSlip: null,
+    ninSlipUrl: undefined,
+    location: null,
+    tier2FaceVideo: null,
+    tier2FaceVideoUrl: undefined,
+    addressIdFile: null,
+    addressIdFileUrl: undefined,
+    tier3FaceVideo: null,
+    tier3FaceVideoUrl: undefined,
   },
-  feedback: null,
-  trustLog: [],
-  hydrated: false,
+  timeline: [],
 })
 
-const sanitizeArray = <T,>(
-  incoming: unknown,
-  fallback: () => T,
-  length: number,
-  guard?: (value: unknown) => value is T,
-): T[] => {
-  if (!Array.isArray(incoming)) {
-    return Array.from({ length }, fallback) as T[]
-  }
-  return Array.from({ length }, (_, idx) => {
-    const value = incoming[idx]
-    if (guard && !guard(value)) {
-      return fallback()
-    }
-    return value ?? fallback()
-  }) as T[]
+const ensureTierStatuses = (
+  tierStatuses: Record<TierNumber, 'locked' | 'current' | 'completed'>,
+  tier: TierNumber,
+  status: 'locked' | 'current' | 'completed',
+) => {
+  const next = { ...tierStatuses }
+  next[tier] = status
+  return next
 }
 
-const sanitizeState = (raw: unknown): VerificationState | null => {
-  if (!raw || typeof raw !== 'object') {
-    return null
+const appendTimeline = (timeline: TimelineEntry[], entry: TimelineEntry): TimelineEntry[] => [entry, ...timeline].slice(0, 32)
+
+const applyManualReviewOutcome = (
+  state: VerificationState,
+  manualReview: ManualReviewState | null,
+  stepId: StepId,
+): VerificationState => {
+  if (!manualReview) {
+    return state
   }
 
-  const parsed = raw as Partial<VerificationState>
-  const base = createInitialState()
+  const definition = getStepDefinition(stepId)
+  const nextTierStatuses = { ...state.tierStatuses }
 
-  let stepStatuses = sanitizeArray<StepStatus>(
-    parsed.stepStatuses,
-    () => 'locked' as StepStatus,
-    LEVEL_CONFIG.length,
-    (value): value is StepStatus =>
-      value === 'locked' || value === 'current' || value === 'passed' || value === 'failed',
-  )
+  Object.entries(nextTierStatuses).forEach(([tierKey, value]) => {
+    const tierNumber = Number(tierKey) as TierNumber
+    if (tierNumber > manualReview.tierLocked) {
+      nextTierStatuses[tierNumber] = 'locked'
+    } else if (value === 'locked' && tierNumber <= manualReview.tierLocked) {
+      nextTierStatuses[tierNumber] = tierNumber === manualReview.tierLocked ? 'current' : 'completed'
+    }
+  })
 
-  if (stepStatuses.every((status) => status === 'locked')) {
-    stepStatuses = [...stepStatuses]
-    stepStatuses[0] = 'current'
-  }
-
-  const stepScore = sanitizeArray<number>(parsed.stepScore, () => 0, LEVEL_CONFIG.length, (value): value is number => typeof value === 'number')
-
-  const total = Math.min(
-    MAX_SCORE,
-    Math.max(
-      0,
-      stepScore.reduce((sum, value) => sum + (typeof value === 'number' ? value : 0), 0),
-    ),
-  )
-
-  const attempts: Record<AttemptKey, number> = {
-    address: Math.max(0, Math.min(5, parsed.attempts?.address ?? 0)),
-    face: Math.max(0, Math.min(5, parsed.attempts?.face ?? 0)),
-  }
-
-  const trustLog = Array.isArray(parsed.trustLog)
-    ? parsed.trustLog
-        .filter((entry): entry is TrustLogEntry =>
-          entry &&
-          typeof entry === 'object' &&
-          typeof (entry as TrustLogEntry).id === 'string' &&
-          typeof (entry as TrustLogEntry).step === 'number' &&
-          ((entry as TrustLogEntry).outcome === 'success' || (entry as TrustLogEntry).outcome === 'failure') &&
-          typeof (entry as TrustLogEntry).note === 'string' &&
-          typeof (entry as TrustLogEntry).label === 'string' &&
-          typeof (entry as TrustLogEntry).delta === 'number' &&
-          typeof (entry as TrustLogEntry).timestamp === 'number',
-        )
-        .slice(0, 20)
-    : []
+  const targetIndex = stepOrder.indexOf(definition.id)
+  const currentIndex = Math.min(state.currentStepIndex, targetIndex)
 
   return {
-    ...base,
-    ...parsed,
-  stepStatuses,
-    stepScore,
-    score: total,
-    attempts,
-    trustLog,
-    feedback: null,
-    hydrated: true,
-    currentStep: Math.min(Math.max(parsed.currentStep ?? 1, 1), LEVEL_CONFIG.length),
+    ...state,
+    tierStatuses: nextTierStatuses,
+    manualReview,
+    currentStepIndex: currentIndex,
   }
 }
 
 const reducer = (state: VerificationState, action: Action): VerificationState => {
   switch (action.type) {
-    case 'SET_BASIC_INFO':
+    case 'BEGIN_STEP': {
+      const current = state.steps[action.stepId]
       return {
         ...state,
-        firstName: action.payload.firstName,
-        surname: action.payload.surname,
+        steps: {
+          ...state.steps,
+          [action.stepId]: {
+            ...current,
+            phase: 'loading',
+            error: undefined,
+          },
+        },
+      }
+    }
+
+    case 'COMPLETE_STEP': {
+      const current = state.steps[action.stepId]
+      const definition = getStepDefinition(action.stepId)
+      const message = action.message ?? definition.successHeadline
+      const nextSteps = {
+        ...state.steps,
+        [action.stepId]: {
+          ...current,
+          phase: 'success',
+          attempts: current.attempts,
+          message: message ?? current.message,
+          error: undefined,
+        },
       }
 
-    case 'REGISTER_GOOGLE_PROFILE':
-      return {
-        ...state,
-        email: action.payload.email,
-        googleName: action.payload.name,
-        googleAvatar: action.payload.avatar,
-      }
-
-    case 'SET_ADDRESS':
-      return {
-        ...state,
-        address: action.payload,
-      }
-
-    case 'SET_ID_DOCUMENT':
-      return {
-        ...state,
-        idUploaded: true,
-        idDocumentName: action.payload.fileName,
-        idPreviewUrl: action.payload.previewUrl,
-      }
-
-    case 'SET_FACE_DOCUMENT':
-      return {
-        ...state,
-        faceVerified: action.payload.verified,
-        faceImageName: action.payload.fileName,
-        facePreviewUrl: action.payload.previewUrl,
-      }
-
-    case 'SET_LOCATION':
-      return {
-        ...state,
-        locationCoords: action.payload.coords,
-        locationMatch: action.payload.match,
-      }
-
-    case 'RECORD_OUTCOME': {
-      const { step, outcome, tone, message, scoreOverride, penaltyOverride } = action.payload
-      const index = Math.min(Math.max(step - 1, 0), LEVEL_CONFIG.length - 1)
-      const meta = LEVEL_CONFIG[index]
-      const prevScoreForLevel = state.stepScore[index] ?? 0
-      const stepScore = [...state.stepScore]
-
-      let nextScoreForLevel = prevScoreForLevel
-
-      if (outcome === 'success') {
-        const desired = typeof scoreOverride === 'number' ? scoreOverride : meta.points
-        nextScoreForLevel = Math.max(0, Math.min(meta.points, desired))
+      let nextTierStatuses = { ...state.tierStatuses }
+      if (isLastStepOfTier(action.stepId)) {
+        nextTierStatuses = ensureTierStatuses(nextTierStatuses, definition.tier, 'completed')
+        if (definition.tier < 3) {
+          const nextTier = (definition.tier + 1) as TierNumber
+          if (nextTierStatuses[nextTier] === 'locked') {
+            nextTierStatuses = ensureTierStatuses(nextTierStatuses, nextTier, 'current')
+          }
+        }
       } else {
-        const penaltyBase = typeof penaltyOverride === 'number' ? penaltyOverride : meta.penalty
-        const penalty = Math.max(0, penaltyBase)
-        const lowerBound = -Math.max(penalty, Math.ceil(meta.points / 2))
-        nextScoreForLevel = Math.max(lowerBound, prevScoreForLevel - penalty)
+        nextTierStatuses = ensureTierStatuses(nextTierStatuses, definition.tier, 'current')
       }
 
-      stepScore[index] = nextScoreForLevel
-      const recalculatedScore = Math.max(
-        0,
-        Math.min(
-          state.maxScore,
-          stepScore.reduce((acc, value) => acc + value, 0),
-        ),
-      )
-
-      const stepStatuses = [...state.stepStatuses]
-      stepStatuses[index] = outcome === 'success' ? 'passed' : 'failed'
-
-      const delta = nextScoreForLevel - prevScoreForLevel
-
-      const feedbackTone: FeedbackTone = tone
-        ? tone
-        : outcome === 'success'
-          ? 'success'
-          : delta < 0
-            ? 'error'
-            : 'warning'
-
-      const trustLogEntry: TrustLogEntry = {
-        id: Math.random().toString(36).slice(2),
-        step: meta.step,
-        label: meta.title,
-        outcome,
-        delta,
-        note: message,
+      const timelineEntry: TimelineEntry = {
+        stepId: action.stepId,
+        outcome: 'success',
+        note: action.timelineNote ?? message ?? definition.title,
         timestamp: Date.now(),
       }
 
       return {
         ...state,
-        stepScore,
-        score: recalculatedScore,
-        stepStatuses,
-        feedback: { tone: feedbackTone, message },
-        trustLog: [trustLogEntry, ...state.trustLog].slice(0, 25),
+        steps: nextSteps,
+        data: {
+          ...state.data,
+          ...(action.data ?? {}),
+        },
+        tierStatuses: nextTierStatuses,
+        manualReview: state.manualReview && state.manualReview.tierLocked < definition.tier ? state.manualReview : null,
+        timeline: appendTimeline(state.timeline, timelineEntry),
       }
     }
 
-    case 'INCREMENT_ATTEMPT':
-      return {
+    case 'FAIL_STEP': {
+      const current = state.steps[action.stepId]
+      const attempts = current.attempts + 1
+      const phase: StepPhase = action.limitReached ? 'blocked' : 'error'
+      const definition = getStepDefinition(action.stepId)
+      const timelineEntry: TimelineEntry = {
+        stepId: action.stepId,
+        outcome: 'failure',
+        note: action.error,
+        timestamp: Date.now(),
+      }
+
+      const nextState: VerificationState = {
         ...state,
-        attempts: {
-          ...state.attempts,
-          [action.payload]: Math.min(5, state.attempts[action.payload] + 1),
+        steps: {
+          ...state.steps,
+          [action.stepId]: {
+            ...current,
+            attempts,
+            phase,
+            error: action.error,
+            message: undefined,
+          },
+        },
+        timeline: appendTimeline(state.timeline, timelineEntry),
+      }
+
+      if (action.manualReview) {
+        return applyManualReviewOutcome(nextState, action.manualReview, action.stepId)
+      }
+
+      if (definition.limitOutcome === 'manual-review' && action.limitReached) {
+        const manualReview: ManualReviewState = {
+          title: 'Manual verification required',
+          message: definition.limitMessage ?? 'We need a specialist to complete this step.',
+          tierLocked: definition.tier,
+        }
+        return applyManualReviewOutcome(nextState, manualReview, action.stepId)
+      }
+
+      if (definition.limitOutcome === 'lock-tier' && action.limitReached) {
+        const manualReview: ManualReviewState = {
+          title: 'Verification paused',
+          message: definition.limitMessage ?? 'We cannot progress to the next tier right now.',
+          tierLocked: (definition.tier - 1) as TierNumber,
+        }
+        return applyManualReviewOutcome(nextState, manualReview, action.stepId)
+      }
+
+      return nextState
+    }
+
+    case 'ADVANCE_STEP': {
+      const currentIndex = state.currentStepIndex
+      if (currentIndex >= TOTAL_STEPS - 1) {
+        return state
+      }
+      const nextIndex = currentIndex + 1
+      const nextStepId = stepOrder[nextIndex]
+      const nextStepState = state.steps[nextStepId]
+
+      const updatedSteps = {
+        ...state.steps,
+        [nextStepId]: {
+          ...nextStepState,
+          phase: nextStepState.phase === 'success' ? nextStepState.phase : 'active',
         },
       }
 
-    case 'NEXT_STEP': {
-      const nextStep = Math.min(state.currentStep + 1, state.totalSteps)
-      const stepStatuses = [...state.stepStatuses]
-      if (stepStatuses[nextStep - 1] === 'locked') {
-        stepStatuses[nextStep - 1] = 'current'
-      }
+      const nextDefinition = getStepDefinition(nextStepId)
+      const nextTierStatuses = ensureTierStatuses(state.tierStatuses, nextDefinition.tier, 'current')
+
       return {
         ...state,
-        currentStep: nextStep,
-        stepStatuses,
+        currentStepIndex: nextIndex,
+        steps: updatedSteps,
+        tierStatuses: nextTierStatuses,
       }
     }
 
-    case 'PREV_STEP': {
-      const previousStep = Math.max(state.currentStep - 1, 1)
-      const stepStatuses = [...state.stepStatuses]
-      if (stepStatuses[previousStep - 1] === 'locked') {
-        stepStatuses[previousStep - 1] = 'current'
+    case 'GO_BACK': {
+      if (state.currentStepIndex === 0) {
+        return state
       }
-      if (stepStatuses[state.currentStep - 1] === 'current') {
-        stepStatuses[state.currentStep - 1] = 'locked'
-      }
+      const previousIndex = state.currentStepIndex - 1
+      const previousStepId = stepOrder[previousIndex]
+      const previousState = state.steps[previousStepId]
+
       return {
         ...state,
-        currentStep: previousStep,
-        stepStatuses,
+        currentStepIndex: previousIndex,
+        steps: {
+          ...state.steps,
+          [previousStepId]: {
+            ...previousState,
+            phase: previousState.phase === 'success' ? previousState.phase : 'active',
+          },
+        },
       }
     }
 
     case 'GO_TO_STEP': {
-      const target = Math.min(Math.max(action.payload, 1), state.totalSteps)
-      const stepStatuses = [...state.stepStatuses]
-      if (stepStatuses[target - 1] === 'locked') {
-        stepStatuses[target - 1] = 'current'
+      const index = getStepIndex(action.stepId)
+      if (index === -1) {
+        return state
       }
+      const targetStep = state.steps[action.stepId]
       return {
         ...state,
-        currentStep: target,
-        stepStatuses,
+        currentStepIndex: index,
+        steps: {
+          ...state.steps,
+          [action.stepId]: {
+            ...targetStep,
+            phase: targetStep.phase === 'success' ? targetStep.phase : 'active',
+          },
+        },
       }
     }
 
-    case 'SET_FEEDBACK':
+    case 'SET_DATA':
       return {
         ...state,
-        feedback: action.payload,
+        data: {
+          ...state.data,
+          ...action.data,
+        },
       }
 
-    case 'CLEAR_FEEDBACK':
-      return {
-        ...state,
-        feedback: null,
-      }
+    case 'SET_MANUAL_REVIEW':
+      return applyManualReviewOutcome(state, action.manualReview, stepOrder[state.currentStepIndex])
 
     case 'RESET':
       return createInitialState()
 
-    case 'HYDRATE':
-      return action.payload
-
-    case 'MARK_HYDRATED':
-      return {
-        ...state,
-        hydrated: true,
-      }
-
     default:
       return state
+  }
+}
+
+const readableError = (error: unknown): string => {
+  if (error instanceof Error) {
+    return error.message || 'Something went wrong'
+  }
+  if (typeof error === 'string') {
+    return error
+  }
+  try {
+    return JSON.stringify(error)
+  } catch {
+    return 'Something went wrong'
   }
 }
 
@@ -510,74 +411,190 @@ const VerificationContext = createContext<VerificationContextValue | undefined>(
 export const VerificationProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, dispatch] = useReducer(reducer, undefined, createInitialState)
 
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY)
-      if (!raw) {
-        dispatch({ type: 'MARK_HYDRATED' })
-        return
+  const currentStep = FLOW_STEPS[state.currentStepIndex]
+  const currentStepState = state.steps[currentStep.id]
+
+  const performStep = useCallback<VerificationContextValue['performStep']>(
+    async (stepId, task, options) => {
+      const definition = getStepDefinition(stepId)
+      const stepState = state.steps[stepId]
+
+      if (state.manualReview && definition.tier > state.manualReview.tierLocked) {
+        return false
       }
-      const parsed = JSON.parse(raw)
-      const sanitized = sanitizeState(parsed)
-      if (sanitized) {
-        dispatch({ type: 'HYDRATE', payload: sanitized })
-        return
+
+      if (definition.attemptLimit !== undefined && stepState.attempts >= definition.attemptLimit) {
+        return false
       }
-      dispatch({ type: 'MARK_HYDRATED' })
-    } catch (error) {
-      if (window.__ONBOARDX_DEBUG__) {
-        console.error('Failed to hydrate verification state', error)
+
+      if (stepState.phase === 'blocked') {
+        return false
       }
-      dispatch({ type: 'MARK_HYDRATED' })
-    }
+
+      dispatch({ type: 'BEGIN_STEP', stepId })
+      try {
+        const resultRaw = await Promise.resolve(typeof task === 'function' ? task() : undefined)
+        const result = resultRaw ?? {}
+        const message = options?.successMessage ?? result.message ?? definition.successHeadline
+        dispatch({
+          type: 'COMPLETE_STEP',
+          stepId,
+          message,
+          data: result.data,
+          timelineNote: result.timelineNote,
+        })
+
+        const shouldAdvance =
+          (options?.autoAdvance ?? definition.autoAdvance ?? false) && getStepIndex(stepId) < stepOrder.length - 1
+
+        if (shouldAdvance) {
+          dispatch({ type: 'ADVANCE_STEP', fromStep: stepId })
+        }
+        return true
+      } catch (error) {
+        const message = readableError(error)
+        const limit = definition.attemptLimit
+        const attempts = state.steps[stepId].attempts + 1
+        const limitReached = typeof limit === 'number' ? attempts >= limit : false
+
+        let manualReview: ManualReviewState | null = null
+        if (limitReached && definition.limitOutcome) {
+          manualReview = buildManualReview(definition.limitOutcome, definition.limitMessage, definition.tier)
+        }
+
+        dispatch({
+          type: 'FAIL_STEP',
+          stepId,
+          error: message,
+          limitReached,
+          manualReview,
+        })
+        return false
+      }
+    },
+    [state.steps, state.manualReview],
+  )
+
+  const updateData = useCallback<VerificationContextValue['updateData']>((data) => {
+    dispatch({ type: 'SET_DATA', data })
   }, [])
 
-  useEffect(() => {
-    if (!state.hydrated) return
-    const { feedback, idPreviewUrl, facePreviewUrl, ...persistable } = state
-    try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          ...persistable,
-          idPreviewUrl: '',
-          facePreviewUrl: '',
-        }),
-      )
-    } catch (error) {
-      if (window.__ONBOARDX_DEBUG__) {
-        console.error('Failed to persist verification state', error)
+  const getStepState = useCallback<VerificationContextValue['getStepState']>(
+    (stepId) => state.steps[stepId],
+    [state.steps],
+  )
+
+  const getAttemptsLeft = useCallback<VerificationContextValue['getAttemptsLeft']>(
+    (stepId) => {
+      const definition = getStepDefinition(stepId)
+      if (definition.attemptLimit === undefined) {
+        return null
+      }
+      const attemptsLeft = definition.attemptLimit - state.steps[stepId].attempts
+      return Math.max(0, attemptsLeft)
+    },
+    [state.steps],
+  )
+
+  const canGoBack = state.currentStepIndex > 0
+
+  const canGoNext = useMemo(() => {
+    if (state.manualReview) {
+      const nextIndex = state.currentStepIndex + 1
+      if (nextIndex >= stepOrder.length) {
+        return false
+      }
+      const nextStep = FLOW_STEPS[nextIndex]
+      if (nextStep.tier > state.manualReview.tierLocked) {
+        return false
       }
     }
-  }, [state])
+
+    if (state.currentStepIndex >= stepOrder.length - 1) {
+      return false
+    }
+
+    return currentStepState.phase === 'success'
+  }, [state.currentStepIndex, state.manualReview, currentStepState.phase])
+
+  const goNext = useCallback(() => {
+    if (!canGoNext) {
+      return
+    }
+    dispatch({ type: 'ADVANCE_STEP', fromStep: currentStep.id })
+  }, [canGoNext, currentStep.id])
+
+  const goBack = useCallback(() => {
+    if (!canGoBack) {
+      return
+    }
+    dispatch({ type: 'GO_BACK' })
+  }, [canGoBack])
+
+  const goToStep = useCallback<VerificationContextValue['goToStep']>(
+    (stepId) => {
+      const definition = getStepDefinition(stepId)
+      if (state.manualReview && definition.tier > state.manualReview.tierLocked) {
+        return
+      }
+      dispatch({ type: 'GO_TO_STEP', stepId })
+    },
+    [state.manualReview],
+  )
+
+  const reset = useCallback(() => {
+    dispatch({ type: 'RESET' })
+  }, [])
 
   const value = useMemo<VerificationContextValue>(
     () => ({
+      definitions: FLOW_STEPS,
+      stepOrder,
       state,
-      levelConfig: LEVEL_CONFIG,
-      maxScore: MAX_SCORE,
-      recordOutcome: (payload) => dispatch({ type: 'RECORD_OUTCOME', payload }),
-      setBasicInfo: (payload) => dispatch({ type: 'SET_BASIC_INFO', payload }),
-      registerGoogleProfile: (payload) => dispatch({ type: 'REGISTER_GOOGLE_PROFILE', payload }),
-      setAddress: (address) => dispatch({ type: 'SET_ADDRESS', payload: address }),
-      setIdDocument: (payload) => dispatch({ type: 'SET_ID_DOCUMENT', payload }),
-      setFaceDocument: (payload) => dispatch({ type: 'SET_FACE_DOCUMENT', payload }),
-      setLocationDecision: (payload) => dispatch({ type: 'SET_LOCATION', payload }),
-      incrementAttempt: (key) => dispatch({ type: 'INCREMENT_ATTEMPT', payload: key }),
-      goNext: () => dispatch({ type: 'NEXT_STEP' }),
-      goBack: () => dispatch({ type: 'PREV_STEP' }),
-      goToStep: (step) => dispatch({ type: 'GO_TO_STEP', payload: step }),
-      reset: () => {
-        localStorage.removeItem(STORAGE_KEY)
-        dispatch({ type: 'RESET' })
-      },
-      clearFeedback: () => dispatch({ type: 'CLEAR_FEEDBACK' }),
-      setFeedback: (feedback) => dispatch({ type: 'SET_FEEDBACK', payload: feedback }),
+      currentStep,
+      currentStepState,
+      manualReview: state.manualReview,
+      performStep,
+      updateData,
+      getStepState,
+      getAttemptsLeft,
+      goNext,
+      goBack,
+      goToStep,
+      canGoNext,
+      canGoBack,
+      isAtEnd: state.currentStepIndex >= stepOrder.length - 1,
+      reset,
     }),
-    [state],
+    [state, currentStep, currentStepState, performStep, updateData, getStepState, getAttemptsLeft, goNext, goBack, goToStep, canGoNext, canGoBack],
   )
 
   return <VerificationContext.Provider value={value}>{children}</VerificationContext.Provider>
+}
+
+const buildManualReview = (outcome: LimitOutcome, message: string | undefined, tier: TierNumber): ManualReviewState => {
+  if (outcome === 'lock-tier') {
+    const targetTier = (tier - 1) as TierNumber
+    return {
+      title: 'Progress paused at Tier 2',
+      message: message ?? 'We hit the limit for this location check. We\'ll keep you at the previous tier and follow up manually.',
+      tierLocked: targetTier < 1 ? 1 : targetTier,
+    }
+  }
+
+  if (outcome === 'block-step') {
+    return {
+      title: 'Step blocked',
+      message: message ?? 'We need a live agent to finish this step.',
+      tierLocked: tier,
+    }
+  }
+
+  return {
+    title: 'Manual verification required',
+    message: message ?? 'We need a specialist to finish this verification.',
+    tierLocked: tier,
+  }
 }
 
 export const useVerification = (): VerificationContextValue => {

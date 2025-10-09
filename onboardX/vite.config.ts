@@ -5,7 +5,7 @@ export default defineConfig({
   plugins: [react()],
   server: {
     allowedHosts: [
-      '55c762394bf8.ngrok-free.app', // 👈 your ngrok host here
+      '4af777fcb45d.ngrok-free.app', // 👈 your ngrok host here
     ],
   },
 })
